@@ -44,9 +44,11 @@ declare global {
 
 declare const DSH_REMOTE_CLIENT_MODULE_ID: string | undefined
 
+// [fork-identity] BEGIN — fallback module id is the scoped fork package name.
 const clientModuleId = typeof DSH_REMOTE_CLIENT_MODULE_ID === 'string'
   ? DSH_REMOTE_CLIENT_MODULE_ID
-  : 'ds-harness-remote'
+  : '@musdrop/ds-harness-remote'
+// [fork-identity] END
 const controlRouteBackoffStepsMs = [1_000, 2_000, 5_000, 10_000, 30_000] as const
 
 // Install before ModuleLoader activation and React rendering: other plugins may
@@ -106,7 +108,9 @@ window.__ModuleLoader__.load({
     // section, so this jumps straight to the Remote card instead of requiring a
     // scroll through the whole document.
     function RemotePluginSettingsAction(props: { t: Translate; subject?: unknown }): unknown {
-      if (pluginSubjectPackageName(props.subject) !== 'ds-harness-remote') return null
+      // [fork-identity] BEGIN — subject match uses the scoped fork package name.
+      if (pluginSubjectPackageName(props.subject) !== '@musdrop/ds-harness-remote') return null
+      // [fork-identity] END
       const label = props.t('openPluginSettings')
       return React.createElement('button', {
         type: 'button',
@@ -660,7 +664,11 @@ window.__ModuleLoader__.load({
       // (`cordis.patch.yml` row `ds-harness-remote`).
       ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
         name: 'plugins.row.config',
-        key: 'ds-harness-remote#ds-harness-remote',
+        // [fork-identity] BEGIN — row slot key must carry the scoped fork name.
+        // The key must match the installed package name; the host resolves slot
+        // ownership by it.
+        key: `${clientModuleId}#ds-harness-remote`,
+        // [fork-identity] END
         locale: localeNamespace,
         inject: () => ({
           control,
@@ -674,7 +682,9 @@ window.__ModuleLoader__.load({
       // package name.
       ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
         name: 'plugins.bundle.config',
-        key: 'ds-harness-remote',
+        // [fork-identity] BEGIN — bundle slot key follows the same fork name.
+        key: clientModuleId,
+        // [fork-identity] END
         locale: localeNamespace,
         inject: () => ({
           control,
