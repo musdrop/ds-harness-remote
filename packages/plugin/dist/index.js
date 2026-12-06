@@ -95950,6 +95950,11 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
   async ensureConnected(targetDeviceId, signal, isCurrent) {
     const lifetime2 = this.remoteLifetime.signal;
     if (this.connected?.target.deviceId === targetDeviceId) return this.connected;
+    const borrowed = this.borrowHeld.get(targetDeviceId)?.();
+    if (borrowed !== void 0 && isCurrent?.() !== false && !this.closed && !lifetime2.aborted) {
+      signal?.throwIfAborted();
+      return borrowed;
+    }
     signal = this.beginSelection(signal);
     const next = await this.connect(targetDeviceId, signal);
     const assertCurrent = () => {

@@ -1460,6 +1460,26 @@ export class ClientModeRuntime {
   ): Promise<ConnectedRemote> {
     const lifetime = this.remoteLifetime.signal
     if (this.connected?.target.deviceId === targetDeviceId) return this.connected
+    /*
+     * Reuse the connection a borrowed model stream is holding.
+     *
+     * A Host keeps one connection per device: a second one for the same peer is
+     * closed as `CONNECTION_REPLACED`, which cancels whatever the first was
+     * carrying. So browsing a directory, listing workspaces or opening a remote
+     * workspace while a borrowed reply streams would dial a second connection
+     * and take the reply down with it — the caller saw this as
+     * "RPC model.share.chunk was aborted" mid-answer.
+     *
+     * This is the single acquisition point every UI query funnels through, so
+     * handling it here covers all of them at once instead of patching each
+     * caller. It runs before `beginSelection` on purpose: joining the borrowed
+     * connection must not disturb the warm UI selection, and it must not dial.
+     */
+    const borrowed = this.borrowHeld.get(targetDeviceId)?.()
+    if (borrowed !== undefined && isCurrent?.() !== false && !this.closed && !lifetime.aborted) {
+      signal?.throwIfAborted()
+      return borrowed
+    }
     signal = this.beginSelection(signal)
     const next = await this.connect(targetDeviceId, signal)
     const assertCurrent = (): void => {

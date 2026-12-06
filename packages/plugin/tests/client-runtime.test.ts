@@ -179,6 +179,48 @@ describe('model sharing connection ownership', () => {
     expect(connect).toHaveBeenCalledTimes(1)
     transport.release?.()
   })
+  it('never dials for a workspace operation while a borrowed stream holds the peer', async () => {
+    // `ensureConnected` is the single acquisition point behind every workspace
+    // query: listing directories, listing workspaces, and opening or creating a
+    // remote, CodeX or Cursor workspace all funnel through it. Each of them used
+    // to dial, and the Host closes the previous connection for a device
+    // (`CONNECTION_REPLACED`), aborting the borrowed reply mid-stream.
+    //
+    // Pinned at the acquisition point rather than per caller: patching callers
+    // one by one is what left `openRemoteWorkspace` and the CodeX/Cursor paths
+    // broken after the first fix.
+    const borrowed = {
+      target: { deviceId: 'host' },
+      client: {
+        rpc: vi.fn(async () => ({ closed: true })),
+        getStats: () => ({ connected: true }),
+        onClose: vi.fn(),
+        close: vi.fn(async () => {}),
+      },
+    }
+    const connect = vi.fn(async () => borrowed)
+    const borrowHeld = new Map<string, () => unknown>([['host', () => borrowed]])
+    const state = {
+      closed: false,
+      identity: {},
+      remoteLifetime: new AbortController(),
+      connected: undefined as unknown,
+      borrowHeld,
+      beginSelection: (s: AbortSignal | undefined) => s,
+      closePreview: async () => undefined,
+      connection: { connect, clearConnectionProgress: () => undefined },
+    }
+    const ensure = (ClientModeRuntime.prototype as unknown as {
+      ensureConnected: (d: string, s?: AbortSignal, c?: () => boolean) => Promise<unknown>
+    }).ensureConnected
+
+    await expect(ensure.call(state, 'host', new AbortController().signal)).resolves.toBe(borrowed)
+
+    // It returned the borrowed connection instead of promoting a new one, and
+    // no second dial happened.
+    expect(connect).not.toHaveBeenCalled()
+    expect(state.connected).toBeUndefined()
+  })
   it('re-registers the connection after release and reuse', async () => {
     // A source can be disabled and re-enabled, or the Host can come back after
     // a failure: the same transport then reconnects. It must publish that new
