@@ -95980,9 +95980,13 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
   }
   assertRemoteCurrent(remote, signal) {
     signal?.throwIfAborted();
-    if (this.closed || this.connected !== remote) {
+    if (this.closed) {
       throw new ClientModeError("CANCELLED", "The Remote workspace request was superseded or closed.");
     }
+    if (this.connected === remote) return;
+    const borrowed = remote.target === void 0 ? void 0 : this.borrowHeld.get(remote.target.deviceId)?.();
+    if (borrowed === remote && remote.client.getStats().connected) return;
+    throw new ClientModeError("CANCELLED", "The Remote workspace request was superseded or closed.");
   }
   async syncIdentityIfStarted(options) {
     if (!this.started || this.closed || this.host?.hostStatus().pairingHostOnly) return;

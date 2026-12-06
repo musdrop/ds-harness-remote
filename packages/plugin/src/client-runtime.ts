@@ -1508,9 +1508,23 @@ export class ClientModeRuntime {
 
   private assertRemoteCurrent(remote: ConnectedRemote, signal?: AbortSignal): void {
     signal?.throwIfAborted()
-    if (this.closed || this.connected !== remote) {
+    if (this.closed) {
       throw new ClientModeError('CANCELLED', 'The Remote workspace request was superseded or closed.')
     }
+    if (this.connected === remote) return
+    /*
+     * A borrowed model stream holds its own connection, which is not
+     * `this.connected`. Treating that as "superseded" made every workspace
+     * operation fail with a misleading cancellation while a borrowed reply was
+     * running — and, because the transport kept holding the connection, the
+     * workspace stayed unusable even after the reply finished.
+     *
+     * The connection still has to be live: a replaced or closed borrowed
+     * connection must keep failing, or a stale reference would look valid.
+     */
+    const borrowed = remote.target === undefined ? undefined : this.borrowHeld.get(remote.target.deviceId)?.()
+    if (borrowed === remote && remote.client.getStats().connected) return
+    throw new ClientModeError('CANCELLED', 'The Remote workspace request was superseded or closed.')
   }
 
   async syncIdentityIfStarted(options?: { reload?: boolean }): Promise<void> {

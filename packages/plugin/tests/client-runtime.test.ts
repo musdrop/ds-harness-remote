@@ -221,6 +221,47 @@ describe('model sharing connection ownership', () => {
     expect(connect).not.toHaveBeenCalled()
     expect(state.connected).toBeUndefined()
   })
+  it('accepts the borrowed connection as current when opening a workspace', async () => {
+    // `openRemoteWorkspace` re-checks currency between awaits. Requiring
+    // `this.connected === remote` rejected the borrowed connection every time,
+    // so opening a workspace while a borrowed reply ran failed with a
+    // misleading cancellation — and stayed broken afterwards, because the
+    // transport still held the connection.
+    const borrowed = {
+      target: { deviceId: 'host' },
+      client: {
+        rpc: vi.fn(async () => ({ closed: true })),
+        getStats: () => ({ connected: true }),
+        onClose: vi.fn(),
+        close: vi.fn(async () => {}),
+      },
+    }
+    const borrowHeld = new Map<string, () => unknown>([['host', () => borrowed]])
+    const state = {
+      closed: false,
+      connected: { other: true },
+      borrowHeld,
+    }
+    const assertCurrent = (ClientModeRuntime.prototype as unknown as {
+      assertRemoteCurrent: (r: unknown, s?: AbortSignal) => void
+    }).assertRemoteCurrent
+
+    // The borrowed connection is accepted even though it is not `this.connected`.
+    expect(() => assertCurrent.call(state, borrowed, new AbortController().signal)).not.toThrow()
+
+    // A connection nobody holds is still rejected.
+    const stranger = { target: { deviceId: 'host' }, client: { getStats: () => ({ connected: true }) } }
+    expect(() => assertCurrent.call(state, stranger, new AbortController().signal)).toThrow(/superseded or closed/)
+
+    // A borrowed connection that dropped must be rejected too: the peer is gone.
+    const dropped = {
+      target: { deviceId: 'host' },
+      client: { getStats: () => ({ connected: false }) },
+    }
+    const droppedHeld = new Map<string, () => unknown>([['host', () => dropped]])
+    expect(() => assertCurrent.call({ ...state, borrowHeld: droppedHeld }, dropped, new AbortController().signal))
+      .toThrow(/superseded or closed/)
+  })
   it('re-registers the connection after release and reuse', async () => {
     // A source can be disabled and re-enabled, or the Host can come back after
     // a failure: the same transport then reconnects. It must publish that new
