@@ -131490,6 +131490,9 @@ async function activate(ctx, readConfig, entryId, requireRemoteEvents = false, p
           lendingConcurrency,
           isHostControlAllowed
         );
+        host.attachEphemeralImagesTo(
+          safeGetService2(ctx, "attachments") ?? safeGetService2(rootContext(ctx), "attachments")
+        );
         modelShareHosts.add(host);
         host.setClosedHook(() => {
           modelShareHosts.delete(host);

@@ -737,6 +737,37 @@ describe('host image intake', () => {
     host.closeAll()
   })
 
+  it('serves a registered image to the provider through the mounted store', async () => {
+    // Registering bytes is only half the feature: the provider resolves the
+    // citation through the attachment service, whose own read rejects the
+    // stream-qualified id (`ms-…:sha256:…` is not `/^sha256:[a-f0-9]{64}$/`).
+    // Without `attachEphemeralImagesTo` the registry is never consulted and every
+    // borrowed image fails as `INVALID_ATTACHMENT_REF` — the wiring, not the
+    // registration, is what breaks.
+    const host = hostWith()
+    await host.attach('a', { streamId: 's1', attachmentId: 'ms-1:sha256:abc', mediaType: 'image/png', data: png })
+
+    let originalCalls = 0
+    const store = {
+      readImageRequest: async (_ref: unknown, _target: unknown) => {
+        originalCalls += 1
+        throw Object.assign(new Error('Attachment reference is invalid.'), { code: 'INVALID_ATTACHMENT_REF' })
+      },
+    }
+    host.attachEphemeralImagesTo(store as never)
+
+    // A registered id resolves from memory and never reaches the store.
+    const served = await store.readImageRequest({ attachmentId: 'ms-1:sha256:abc' } as never, {})
+    expect(served).toMatchObject({ mediaType: 'image/png', bytes: expect.any(Number) })
+    expect(originalCalls).toBe(0)
+
+    // Anything else still falls through, so this machine's own images keep working.
+    await expect(store.readImageRequest({ attachmentId: 'sha256:other' } as never, {}))
+      .rejects.toMatchObject({ code: 'INVALID_ATTACHMENT_REF' })
+    expect(originalCalls).toBe(1)
+    host.closeAll()
+  })
+
   it('refuses an image for a stream that belongs to another device', async () => {
     const host = hostWith()
     await host.attach('a', { streamId: 's1', attachmentId: 'ms-1:x', mediaType: 'image/png', data: png })

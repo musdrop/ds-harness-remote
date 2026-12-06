@@ -480,6 +480,14 @@ async function activate(
               lendingConcurrency,
               isHostControlAllowed,
             )
+            // Borrowed images are served from memory, so the provider read path
+            // needs one seam into this machine's attachment service. Without
+            // this the registry is never consulted and the provider resolves the
+            // borrower's stream-qualified id against the real store, which
+            // rejects it as an invalid reference.
+            host.attachEphemeralImagesTo(
+              (safeGetService(ctx, 'attachments') ?? safeGetService(rootContext(ctx), 'attachments')) as never,
+            )
             // Track it so disabling lending can revoke streams already running,
             // and drop it again when the connection closes so the registry only
             // ever holds the live connections.
