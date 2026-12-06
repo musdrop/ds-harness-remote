@@ -3,7 +3,11 @@ import { compareVersions } from './version-compare.js'
 import type { PluginUpdateSnapshot } from './update-check.js'
 
 /** npm package name the official plugin manager uses for this bundle. */
-export const REMOTE_PLUGIN_PACKAGE = 'ds-harness-remote'
+// [fork-identity] BEGIN — self-update must look up the scoped name it ships under.
+// [fork-identity] The published fork uses the scoped name; self-update must
+// look up the same id that is actually installed.
+export const REMOTE_PLUGIN_PACKAGE = '@musdrop/ds-harness-remote'
+// [fork-identity] END
 
 /**
  * Result of asking the local Host to replace this plugin.

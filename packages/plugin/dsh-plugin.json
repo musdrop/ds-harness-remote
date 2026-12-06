@@ -1,8 +1,8 @@
 {
   "$schema": "https://dsh.community/schemas/dsh-plugin-0.15.json",
   "id": "com.r2049.ds-harness-remote",
-  "name": "ds-harness-remote",
-  "version": "0.6.10",
+  "name": "@musdrop/ds-harness-remote",
+  "version": "0.6.35",
   "manifestVersion": "0.15",
   "facets": {
     "host": {
