@@ -42,6 +42,27 @@ export function modelShareSyncDue(last: number | undefined, successful: boolean 
   return last === undefined || now - last >= (successful === false ? MODEL_SHARE_SYNC_RETRY_MS : MODEL_SHARE_SYNC_OK_MS)
 }
 
+function sameStringList(left: readonly string[] | undefined, right: readonly string[] | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+/**
+ * A catalog refresh must republish when anything the picker or the call path
+ * reads changes, not just when models are added or removed. Same-id edits to
+ * the label, context window, output limit, reasoning efforts or input
+ * modalities all change what a user can select or what a call may send.
+ */
+function sameSharedModel(left: SharedModel | undefined, right: SharedModel): boolean {
+  return left !== undefined
+    && left.id === right.id
+    && left.name === right.name
+    && left.contextWindow === right.contextWindow
+    && left.maxTokens === right.maxTokens
+    && sameStringList(left.reasoningEfforts, right.reasoningEfforts)
+    && sameStringList(left.inputModalities, right.inputModalities)
+}
+
 interface RegisteredHost {
   handle: AdapterRegistrationHandle
   models: SharedModel[]
@@ -103,18 +124,10 @@ export class BorrowerRuntime {
   private readonly registered = new Map<string, RegisteredHost>()
   /** Last sync outcome per Host, for the settings status line. */
   private readonly states = new Map<string, HostSyncState>()
-  /**
-   * Highest round that has already published a catalog, per Host.
-   *
-   * A round may publish only if no *newer* round has already done so. Comparing
-   * against "started" would be wrong: two rounds can run back to back with each
-   * finishing before the next starts, and the earlier one always finishes first.
-   * The failure this guards is an old reply landing after a newer one already
-   * took effect, so the committed round — not the started round — is the mark.
-   */
-  private readonly syncPublished = new Map<string, number>()
-  /** Round counter per Host, bumped when a sync starts. */
-  private readonly syncRound = new Map<string, number>()
+  /** Monotonic per-host sync epoch so slow older refreshes cannot overwrite newer state. */
+  private readonly hostEpochs = new Map<string, number>()
+  /** Latest transport release callback seen per Host so shared transports are not closed when superseded. */
+  private readonly latestTransportRelease = new Map<string, (() => void) | undefined>()
   private closed = false
 
   constructor(
@@ -123,15 +136,16 @@ export class BorrowerRuntime {
     private readonly logger?: SafeLogger,
   ) {}
 
-  /**
-   * Refresh one Host: ask what it lends, apply this machine's own selection,
-   * and register/update/withdraw the provider accordingly.
-   *
-   * `transport` is supplied by the borrower runtime already bound to `hostId`,
-   * so the adapter can issue `model.share.*` calls over the warm connection.
-   * `models` is not part of it: `reconcile` owns the catalog and hands the
-   * adapter its own accessor.
-   */
+  private bumpHostEpoch(hostId: string): number {
+    const next = (this.hostEpochs.get(hostId) ?? 0) + 1
+    this.hostEpochs.set(hostId, next)
+    return next
+  }
+
+  private isCurrentEpoch(hostId: string, epoch: number): boolean {
+    return !this.closed && this.hostEpochs.get(hostId) === epoch
+  }
+
   async refresh(
     hostId: string,
     hostName: string,
@@ -140,58 +154,19 @@ export class BorrowerRuntime {
     },
   ): Promise<void> {
     if (this.closed) return
-    // Claim this round. A round may publish only while nothing newer has
-    // already published, so a slow answer cannot land on top of a fresher one.
-    const round = (this.syncRound.get(hostId) ?? 0) + 1
-    this.syncRound.set(hostId, round)
-    /**
-     * Whether this round may still publish.
-     *
-     * True while no newer round has committed a result. A round that started
-     * later but has not published yet does not block this one: they are ordered
-     * by completion, which is what the catalog reflects.
-     */
-    const current = (): boolean => !this.closed && (this.syncPublished.get(hostId) ?? 0) < round
-    /** Record this round as the published one. */
-    const publish = (): void => {
-      if (!this.closed) this.syncPublished.set(hostId, round)
-    }
-    /** Drop a superseded round's transport so its held connection cannot leak. */
-    const releaseStale = (): void => {
-      try {
-        transport.release?.()
-      } catch {
-        // Best-effort close; the sync still stops.
-      }
-    }
-    /**
-     * Drop a transport that will not be registered.
-     *
-     * `list()` runs on the transport's own held connection, so a poll that ends
-     * without a provider leaves that connection open. When nothing was
-     * registered yet, `unregister` returns early and `activeHosts()` never
-     * reports the Host, so the connection would survive until the runtime
-     * shuts down. Release it here instead.
-     */
+    const epoch = this.bumpHostEpoch(hostId)
+    this.latestTransportRelease.set(hostId, transport.release)
+    const releaseStale = (): void => this.releaseIfSuperseded(hostId, transport)
     const dropTransport = (): void => {
-      this.unregister(hostId)
-      try {
-        transport.release?.()
-      } catch {
-        // Releasing is best-effort; a failed close must not block the sync.
-      }
+      this.releaseIfUnregistered(hostId, transport)
     }
     const { borrower } = await this.store.read()
-    // Another round may have started while the policy was read. Its transport
-    // will never be used, so its held connection must be released here too —
-    // otherwise a Host polled twice in quick succession leaks one connection.
-    if (!current()) {
+    if (!this.isCurrentEpoch(hostId, epoch)) {
       releaseStale()
       return
     }
     const source = borrower.sources[hostId]
     if (source === undefined || !source.enabled) {
-      publish()
       this.states.set(hostId, { outcome: 'disabled' })
       dropTransport()
       return
@@ -201,15 +176,11 @@ export class BorrowerRuntime {
     let incomplete = false
     try {
       const listed = await transport.list()
-      // A round overtaken by a newer *published* result drops its answer, and
-      // its transport along with it: the connection that transport holds would
-      // otherwise stay open with nobody using it.
-      if (!current()) {
+      if (!this.isCurrentEpoch(hostId, epoch)) {
         releaseStale()
         return
       }
       if (!listed.enabled) {
-        publish()
         this.states.set(hostId, { outcome: 'host-disabled' })
         dropTransport()
         return
@@ -217,13 +188,10 @@ export class BorrowerRuntime {
       lent = listed.models
       incomplete = listed.incomplete === true
     } catch (error: unknown) {
-      // A late failure must not withdraw a provider a newer round already
-      // refreshed: the committed round owns the outcome.
-      if (!current()) {
+      if (!this.isCurrentEpoch(hostId, epoch)) {
         releaseStale()
         return
       }
-      publish()
       // A Host that stopped answering must not leave a dead provider behind.
       this.logger?.warn('model-share: model list failed, withdrawing provider', {
         hostId,
@@ -234,30 +202,18 @@ export class BorrowerRuntime {
       return
     }
 
-    // The adapter only ever sees this bound object, so every optional hook the
-    // caller supplied has to be carried across or it dies here: `onStale` is
-    // how the adapter asks for an immediate resync, and `release` is how a
-    // withdrawal drops the transport's held connection.
     const bound: TransportLink = {
       hostId,
       hostName,
       ...(transport.onStale === undefined ? {} : { onStale: transport.onStale }),
       list: () => transport.list(),
-      ...(transport.copyImage === undefined ? {} : { copyImage: (ref, signal) => transport.copyImage!(ref, signal) }),
-      open: request => transport.open(request),
+      ...(transport.copyImage === undefined ? {} : { copyImage: (ref, streamId, signal) => transport.copyImage!(ref, streamId, signal) }),
+      open: (request, signal) => transport.open(request, signal),
       drain: (streamId, waitMs) => transport.drain(streamId, waitMs),
       close: streamId => transport.close(streamId),
       ...(transport.release === undefined ? {} : { release: transport.release }),
     }
-    // Final claim before publishing: the committed round is the mark, so a
-    // round whose answer arrives after a newer one already took effect drops
-    // its models instead of applying them over the fresher catalog.
-    if (!current()) {
-      releaseStale()
-      return
-    }
-    publish()
-    await this.reconcile(hostId, hostName, bound, lent, incomplete)
+    await this.reconcileWithEpoch(hostId, hostName, bound, lent, incomplete, epoch)
   }
 
   /**
@@ -269,9 +225,9 @@ export class BorrowerRuntime {
    * `list()` opened, so this releases it directly. Streams still running on a
    * previously registered transport are handled by `unregister`'s retire path.
    */
-  private releaseIfUnregistered(hostId: string, transport: TransportLink): void {
+  private releaseIfUnregistered(hostId: string, transport: Pick<BorrowTransport, 'release'>): void {
     if (this.registered.has(hostId)) {
-      this.unregister(hostId)
+      this.unregister(hostId, null)
       return
     }
     try {
@@ -298,7 +254,37 @@ export class BorrowerRuntime {
     incomplete = false,
   ): Promise<void> {
     if (this.closed) return
+    const epoch = this.bumpHostEpoch(hostId)
+    await this.reconcileWithEpoch(hostId, hostName, transport, models, incomplete, epoch)
+  }
+
+  private releaseIfSuperseded(hostId: string, transport: Pick<BorrowTransport, 'release'>): void {
+    const activeRelease = this.latestTransportRelease.get(hostId) ?? this.registered.get(hostId)?.transport?.release
+    if (activeRelease !== undefined && activeRelease === transport.release) return
+    try {
+      transport.release?.()
+    } catch {
+      // Best-effort close; the sync still stops.
+    }
+  }
+
+  private async reconcileWithEpoch(
+    hostId: string,
+    hostName: string,
+    transport: TransportLink,
+    models: readonly SharedModel[],
+    incomplete: boolean,
+    epoch: number,
+  ): Promise<void> {
+    if (!this.isCurrentEpoch(hostId, epoch)) {
+      this.releaseIfSuperseded(hostId, transport)
+      return
+    }
     const { borrower } = await this.store.read()
+    if (!this.isCurrentEpoch(hostId, epoch)) {
+      this.releaseIfSuperseded(hostId, transport)
+      return
+    }
     const source = borrower.sources[hostId]
     const providerId = providerIdForHost(hostId)
 
@@ -343,7 +329,7 @@ export class BorrowerRuntime {
       // Same Host, same provider id: update the live catalog in place so the
       // selector keeps its position and any open session keeps working.
       const changed = existing.holder.models.length !== selected.length
-        || selected.some((entry, index) => existing.holder.models[index]?.id !== entry.id)
+        || selected.some((entry, index) => !sameSharedModel(existing.holder.models[index], entry))
       existing.holder.models = [...selected]
       existing.models = existing.holder.models
       // `holder` alone is invisible to the host: the model picker reads the
@@ -412,14 +398,16 @@ export class BorrowerRuntime {
       // the adapter is what notices a missing model or a dropped connection.
       onStale: reason => holder.current.onStale?.(reason),
       list: () => holder.current.list(),
-      // Follows `holder.current`, which is rebound on every reconcile, so a
-      // transport replaced later still routes image copying correctly.
-      copyImage: (ref, signal) => holder.current.copyImage?.(ref, signal)
-        ?? Promise.reject(new Error('This Host transport cannot copy images.')),
-      open: async request => {
+      copyImage: async (ref, streamId, signal) => {
         const link = holder.current
+        if (link.copyImage === undefined) throw new Error('This Host transport cannot copy images.')
+        if (!holder.streams.has(streamId)) holder.streams.set(streamId, link)
+        return link.copyImage(ref, streamId, signal)
+      },
+      open: async (request, signal) => {
+        const link = holder.streams.get(request.streamId) ?? holder.current
         holder.streams.set(request.streamId, link)
-        try { return await link.open(request) } catch (error) {
+        try { return await link.open(request, signal) } catch (error) {
           holder.streams.delete(request.streamId)
           releaseRetired(link)
           throw error
@@ -458,7 +446,9 @@ export class BorrowerRuntime {
   }
 
   /** Withdraw one Host's provider. Safe to call when nothing is registered. */
-  unregister(hostId: string): void {
+  unregister(hostId: string, outcome: BorrowerSyncOutcome | null = 'disabled'): void {
+    this.bumpHostEpoch(hostId)
+    if (outcome !== null) this.states.set(hostId, { outcome })
     const existing = this.registered.get(hostId)
     if (existing === undefined) return
     try {
@@ -483,8 +473,8 @@ export class BorrowerRuntime {
   /** Withdraw everything; used on plugin unload. */
   close(): void {
     this.closed = true
-    this.states.clear()
     for (const hostId of [...this.registered.keys()]) this.unregister(hostId)
+    this.states.clear()
   }
 
   /** Hosts currently exposed in the local selector. */
