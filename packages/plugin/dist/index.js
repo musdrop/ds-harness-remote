@@ -86225,11 +86225,15 @@ var ClientConnection = class {
   }
   async connect(targetDeviceId, signal, options = {}) {
     signal?.throwIfAborted();
-    const progressRunId = options.background ? -1 : this.context.connectionProgressRun + 1;
-    if (!options.background) {
-      this.context.connectionProgressRun = progressRunId;
-      this.context.connectionProgress = { runId: progressRunId, targetDeviceId, phase: "checking-host" };
-    }
+    let phase = "checking-host";
+    const report = (next, activeTransports) => {
+      phase = next;
+      options.onProgress?.({
+        phase: next,
+        ...activeTransports === void 0 ? {} : { activeTransports }
+      });
+    };
+    report("checking-host");
     const identity3 = this.context.requireIdentity();
     let client;
     let closed = false;
@@ -86244,7 +86248,7 @@ var ClientConnection = class {
       if (serverDevice === void 0) {
         throw new ClientModeError("MEMBERSHIP_REQUIRED", "The selected Host is not authorized for this account.");
       }
-      this.updateConnectionProgress(progressRunId, "authorizing-peer");
+      report("authorizing-peer");
       const target3 = await this.authorizeHostPeer(serverDevice, signal);
       signal?.throwIfAborted();
       const presence = await this.context.server.presenceFor(targetDeviceId, signal);
@@ -86290,7 +86294,7 @@ var ClientConnection = class {
           }
         }
       );
-      const stopProgressTimer = options.background ? () => void 0 : this.beginAttemptProgress(progressRunId, "direct");
+      const stopProgressTimer = this.beginAttemptProgress(report, () => phase, "direct");
       let transport;
       try {
         signal?.throwIfAborted();
@@ -86315,11 +86319,7 @@ var ClientConnection = class {
       const connectedClient = client;
       const connectedTransport = transport;
       const connectedPreference = transportPreferenceForMode(connectedClient.getStats().mode);
-      this.updateConnectionProgress(
-        progressRunId,
-        "connected",
-        connectedPreference === void 0 ? void 0 : [connectedPreference]
-      );
+      report("connected", connectedPreference === void 0 ? void 0 : [connectedPreference]);
       const connectionDetails = await connectedTransport.connectionDetails().catch(() => void 0);
       this.context.logger.info("remote Harness transport ready", {
         targetDeviceId: shortId(target3.deviceId),
@@ -86344,12 +86344,11 @@ var ClientConnection = class {
         target: target3,
         transport: connectedTransport,
         features,
-        progressRunId,
+        progressRunId: -1,
         ...serverDevice.clientVersion === void 0 ? {} : { clientVersion: serverDevice.clientVersion },
         ...serverDevice.harnessVersion === void 0 ? {} : { harnessVersion: serverDevice.harnessVersion }
       };
     } catch (error62) {
-      this.clearConnectionProgress(progressRunId);
       const failure4 = closed && closeError !== void 0 ? closeError : error62;
       await client?.close().catch(() => void 0);
       throw failure4;
@@ -86357,30 +86356,16 @@ var ClientConnection = class {
       signal?.removeEventListener("abort", onAbort);
     }
   }
-  beginAttemptProgress(runId, attempt) {
+  beginAttemptProgress(report, currentPhase, attempt) {
     if (attempt !== "direct") {
-      this.updateConnectionProgress(runId, "probing", [attempt]);
+      report("probing", [attempt]);
       return () => void 0;
     }
-    this.updateConnectionProgress(runId, "probing", ["lan"]);
+    report("probing", ["lan"]);
     const timer2 = setTimeout(() => {
-      if (this.context.connectionProgress?.runId === runId && this.context.connectionProgress.phase === "probing") {
-        this.updateConnectionProgress(runId, "probing", ["p2p"]);
-      }
+      if (currentPhase() === "probing") report("probing", ["p2p"]);
     }, DIRECT_LAN_PROGRESS_DISPLAY_MS);
     return () => clearTimeout(timer2);
-  }
-  updateConnectionProgress(runId, phase, activeTransports) {
-    if (this.context.connectionProgress?.runId !== runId) return;
-    this.context.connectionProgress = {
-      runId,
-      targetDeviceId: this.context.connectionProgress.targetDeviceId,
-      phase,
-      ...activeTransports === void 0 ? {} : { activeTransports }
-    };
-  }
-  clearConnectionProgress(runId) {
-    if (this.context.connectionProgress?.runId === runId) this.context.connectionProgress = void 0;
   }
   async authorizeHostPeer(serverDevice, signal) {
     const descriptor2 = await this.context.server.deviceFor(serverDevice.deviceId, signal);
@@ -94714,18 +94699,6 @@ var ClientModeRuntime = class {
     const owner = this;
     this.reconnect = new ClientReconnect(config2.reconnect);
     this.connection = new ClientConnection({
-      get connectionProgressRun() {
-        return owner.connectionProgressRun;
-      },
-      set connectionProgressRun(value) {
-        owner.connectionProgressRun = value;
-      },
-      get connectionProgress() {
-        return owner.connectionProgress;
-      },
-      set connectionProgress(value) {
-        owner.connectionProgress = value;
-      },
       requireIdentity: (...args) => owner.requireIdentity(...args),
       get server() {
         return owner.server;
@@ -94807,6 +94780,16 @@ var ClientModeRuntime = class {
     }
     return false;
   }
+  connectionHasLease(slot, remote) {
+    const leases = slot.leases.get(remote);
+    return leases !== void 0 && (leases.ui || leases.borrow > 0 || leases.tools > 0);
+  }
+  // Whether a single connection instance must stay open. Ownership is per
+  // instance: another connection's leases in the slot never keep this one alive,
+  // and this one's own leases never justify closing a sibling.
+  connectionOwned(slot, remote) {
+    return this.connectionHasLease(slot, remote) || this.connected === remote || slot.dial !== void 0 && slot.remote === remote && slot.dial.waiters.size > 0;
+  }
   hasBorrowLease(slot) {
     if (slot === void 0) return false;
     for (const leases of slot.leases.values()) {
@@ -94835,7 +94818,9 @@ var ClientModeRuntime = class {
     connectionSignal.throwIfAborted();
     if (this.identity === void 0) await this.ensureIdentity();
     const background = options?.isBackground?.() ?? options?.background ?? false;
-    const remote = await (background ? this.connection.connect(targetDeviceId, connectionSignal, { background: true }) : this.connection.connect(targetDeviceId, connectionSignal)).catch((error62) => {
+    const remote = await this.connection.connect(targetDeviceId, connectionSignal, {
+      onProgress: options?.onProgress
+    }).catch((error62) => {
       if (!connectionSignal.aborted && !background && !this.connected && this.gatewaySwitch.status().target?.deviceId === targetDeviceId) {
         this.noteClientAuthFailure(error62);
       }
@@ -94861,13 +94846,20 @@ var ClientModeRuntime = class {
       controller,
       waiters: /* @__PURE__ */ new Set([firstWaiter]),
       uiWaiters: firstWaiterWantsProgress ? /* @__PURE__ */ new Set([firstWaiter]) : /* @__PURE__ */ new Set(),
+      targetDeviceId: hostId,
+      settled: false,
+      delivered: false,
       promise: void 0
     };
     dial.promise = (async () => {
       try {
         const remote = await this.connect(hostId, controller.signal, {
           background,
-          isBackground: () => background && dial.uiWaiters.size === 0
+          isBackground: () => background && dial.uiWaiters.size === 0,
+          onProgress: (update) => {
+            dial.progress = update;
+            this.publishDialProgress(dial);
+          }
         });
         if (controller.signal.aborted || this.closed || dial.waiters.size === 0) {
           await remote.client.close().catch(() => void 0);
@@ -94878,17 +94870,61 @@ var ClientModeRuntime = class {
           throw new ClientModeError("TRANSPORT_CLOSED", "The Remote connection closed before it became ready.", true);
         }
         slot.remote = remote;
+        dial.delivered = true;
         return remote;
       } finally {
         sessionLifetime.signal.removeEventListener("abort", onSessionAbort);
-        if (slot.dial === dial) slot.dial = void 0;
-        if (slot.remote === void 0 && slot.dial === void 0 && !this.hasActiveSlotLeases(slot) && this.peerSlots.get(hostId) === slot) {
-          this.peerSlots.delete(hostId);
+        dial.settled = true;
+        if (!dial.delivered) {
+          if (slot.dial === dial) slot.dial = void 0;
+          await this.closeUnleasedSlotRemote(hostId, slot);
+        } else {
+          await this.settleDeliveredDial(hostId, slot, dial);
         }
       }
     })();
     void dial.promise.catch(() => void 0);
     return dial;
+  }
+  async settleDeliveredDial(hostId, slot, dial) {
+    if (slot.dial !== dial) return;
+    if (!dial.settled) return;
+    if (dial.waiters.size > 0) return;
+    slot.dial = void 0;
+    await this.closeUnleasedSlotRemote(hostId, slot);
+  }
+  /** Attach a foreground selection to this dial's live progress and publish the stage it already reached. */
+  attachDialProgress(dial) {
+    const runId = this.connectionProgressRun + 1;
+    this.connectionProgressRun = runId;
+    dial.progressRunId = runId;
+    if (dial.progress !== void 0) {
+      this.connectionProgress = {
+        runId,
+        targetDeviceId: dial.targetDeviceId,
+        phase: dial.progress.phase,
+        ...dial.progress.activeTransports === void 0 ? {} : { activeTransports: [...dial.progress.activeTransports] }
+      };
+    }
+    return runId;
+  }
+  publishDialProgress(dial) {
+    if (dial.progressRunId === void 0 || dial.progress === void 0) return;
+    if (dial.progressRunId !== this.connectionProgressRun) return;
+    this.connectionProgress = {
+      runId: dial.progressRunId,
+      targetDeviceId: dial.targetDeviceId,
+      phase: dial.progress.phase,
+      ...dial.progress.activeTransports === void 0 ? {} : { activeTransports: [...dial.progress.activeTransports] }
+    };
+  }
+  detachDialProgress(dial, runId) {
+    if (dial.progressRunId === runId) dial.progressRunId = void 0;
+    if (this.connectionProgress?.runId === runId) this.connectionProgress = void 0;
+  }
+  clearConnectionProgress(runId) {
+    if (runId === void 0) return;
+    if (this.connectionProgress?.runId === runId) this.connectionProgress = void 0;
   }
   async acquirePeerSlot(hostId, lease, signal, options = {}) {
     const activeSignal = signal === void 0 ? this.sessionLifetime.signal : AbortSignal.any([signal, this.sessionLifetime.signal]);
@@ -94926,29 +94962,35 @@ var ClientModeRuntime = class {
         dial.waiters.add(waiter);
         if (options.uiProgress) dial.uiWaiters.add(waiter);
       }
+      const uiRunId = options.uiProgress === true ? this.attachDialProgress(dial) : void 0;
       let remote;
       try {
         remote = await awaitWithSignal(dial.promise, activeSignal);
       } catch (error62) {
         dial.waiters.delete(waiter);
         dial.uiWaiters.delete(waiter);
-        if (dial.waiters.size === 0) {
-          if (!dial.controller.signal.aborted) dial.controller.abort(error62);
-          await this.closeUnleasedSlotRemote(hostId, slot);
-        }
+        if (uiRunId !== void 0) this.detachDialProgress(dial, uiRunId);
+        if (dial.waiters.size === 0 && !dial.controller.signal.aborted) dial.controller.abort(error62);
+        await this.settleDeliveredDial(hostId, slot, dial);
         throw error62;
       }
       dial.waiters.delete(waiter);
       dial.uiWaiters.delete(waiter);
       if (activeSignal.aborted || this.closed) {
-        await this.closeUnleasedSlotRemote(hostId, slot);
+        if (uiRunId !== void 0) this.detachDialProgress(dial, uiRunId);
+        await this.settleDeliveredDial(hostId, slot, dial);
         throw activeSignal.reason instanceof Error ? activeSignal.reason : new ClientModeError("CANCELLED", "The Remote connection request was cancelled.");
       }
-      if (slot.remote === remote && isRemoteAlive(remote)) {
-        this.addSlotLease(slot, remote, lease);
-        return remote;
+      const delivered = remote;
+      const currentRemote = slot.remote;
+      if (currentRemote === delivered && isRemoteAlive(delivered)) {
+        this.addSlotLease(slot, delivered, lease);
+        if (uiRunId !== void 0) delivered.progressRunId = uiRunId;
+        await this.settleDeliveredDial(hostId, slot, dial);
+        return delivered;
       }
-      await this.closeUnleasedSlotRemote(hostId, slot);
+      if (uiRunId !== void 0) this.detachDialProgress(dial, uiRunId);
+      await this.settleDeliveredDial(hostId, slot, dial);
     }
   }
   async acquireUiCandidate(targetDeviceId, signal) {
@@ -94956,10 +94998,6 @@ var ClientModeRuntime = class {
     try {
       return await this.acquirePeerSlot(targetDeviceId, "tools", uiSignal, { background: false, uiProgress: true });
     } catch (error62) {
-      if (!this.connected && this.connectionProgress?.targetDeviceId === targetDeviceId) {
-        this.connectionProgressRun += 1;
-        this.connectionProgress = void 0;
-      }
       if (!uiSignal.aborted && !this.closed && !this.connected && this.gatewaySwitch.status().target?.deviceId === targetDeviceId) {
         this.noteClientAuthFailure(error62);
       }
@@ -94967,8 +95005,9 @@ var ClientModeRuntime = class {
     }
   }
   async closeUnleasedSlotRemote(hostId, slot) {
-    if (slot.dial !== void 0 || this.hasActiveSlotLeases(slot)) return;
+    if (slot.dial !== void 0) return;
     const idleRemote = slot.remote;
+    if (idleRemote !== void 0 && this.connectionOwned(slot, idleRemote)) return;
     slot.remote = void 0;
     if (this.peerSlots.get(hostId) !== slot) {
       if (idleRemote !== void 0 && this.connected !== idleRemote) {
@@ -94976,7 +95015,7 @@ var ClientModeRuntime = class {
       }
       return;
     }
-    this.peerSlots.delete(hostId);
+    if (!this.hasActiveSlotLeases(slot)) this.peerSlots.delete(hostId);
     if (idleRemote !== void 0) {
       await idleRemote.client.close().catch(() => void 0);
     }
@@ -94994,14 +95033,11 @@ var ClientModeRuntime = class {
       else leases.tools = Math.max(0, leases.tools - 1);
       if (!leases.ui && leases.borrow === 0 && leases.tools === 0) slot.leases.delete(remote);
     }
-    if (this.hasActiveSlotLeases(slot)) {
-      if (slot.remote !== remote && this.connected !== remote) {
-        await remote.client.close().catch(() => void 0);
-      }
+    if (this.connectionOwned(slot, remote)) {
       return;
     }
     if (slot.remote === remote) slot.remote = void 0;
-    if (slot.remote === void 0 && this.peerSlots.get(hostId) === slot && slot.dial === void 0) {
+    if (slot.remote === void 0 && slot.dial === void 0 && !this.hasActiveSlotLeases(slot) && this.peerSlots.get(hostId) === slot) {
       this.peerSlots.delete(hostId);
     }
     if (this.connected !== remote) await remote.client.close();
@@ -95591,7 +95627,7 @@ var ClientModeRuntime = class {
         throw new ClientModeError("CANCELLED", "The Remote connection request was superseded or closed.");
       }
       previous = this.promoteUiConnection(next);
-      this.connection.clearConnectionProgress(next.progressRunId);
+      this.clearConnectionProgress(next.progressRunId);
       this.pendingWorkspaceSelection = void 0;
       await this.closeCodexVirtual();
       this.assertRemoteCurrent(next, signal);
@@ -95599,7 +95635,7 @@ var ClientModeRuntime = class {
       this.assertRemoteCurrent(next, signal);
       this.selectRemoteTarget(next);
     } catch (error62) {
-      this.connection.clearConnectionProgress(next.progressRunId);
+      this.clearConnectionProgress(next.progressRunId);
       throw error62;
     } finally {
       await this.releasePeerSlotLease(targetDeviceId, next, "tools");
@@ -96198,9 +96234,9 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
       await this.closePreview();
       assertCurrent();
       previous = this.promoteUiConnection(next);
-      this.connection.clearConnectionProgress(next.progressRunId);
+      this.clearConnectionProgress(next.progressRunId);
     } catch (error62) {
-      this.connection.clearConnectionProgress(next.progressRunId);
+      this.clearConnectionProgress(next.progressRunId);
       throw error62;
     } finally {
       await this.releasePeerSlotLease(targetDeviceId, next, "tools");
@@ -96275,11 +96311,9 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
     const slot = this.peerSlots.get(remote.target.deviceId);
     if (slot !== void 0) {
       slot.leases.delete(remote);
-      if (slot.remote === remote) {
-        slot.remote = void 0;
-        if (!this.hasActiveSlotLeases(slot) && slot.dial === void 0) {
-          this.peerSlots.delete(remote.target.deviceId);
-        }
+      if (slot.remote === remote) slot.remote = void 0;
+      if (slot.remote === void 0 && slot.dial === void 0 && !this.hasActiveSlotLeases(slot) && this.peerSlots.get(remote.target.deviceId) === slot) {
+        this.peerSlots.delete(remote.target.deviceId);
       }
     }
     const dropListeners = this.peerDropListeners.get(remote);
@@ -96313,7 +96347,7 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
         signal.throwIfAborted();
         this.selectRemoteTarget(next);
         this.promoteUiConnection(next);
-        this.connection.clearConnectionProgress(next.progressRunId);
+        this.clearConnectionProgress(next.progressRunId);
         this.recoveryGeneration += 1;
       } finally {
         await this.releasePeerSlotLease(remote.target.deviceId, next, "tools");
@@ -129187,7 +129221,7 @@ function explainHostRejection(error62, hostName, hostId, modelId) {
   const remoteCode = error62?.code;
   const detail = error62 instanceof Error ? error62.message : typeof error62 === "string" ? error62 : "";
   const lower = detail.toLowerCase();
-  if (["TRANSPORT_CLOSED", "CLIENT_CLOSED", "RPC_TIMEOUT", "CONNECTION_FAILED", "CONNECTION_REPLACED", "CANCELLED", "TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND"].includes(typeof remoteCode === "string" ? remoteCode : "") || lower.includes("cannot start after the remote client closed") || lower.includes("client closed") || lower.includes("socket hang up")) {
+  if (["HOST_OFFLINE", "TRANSPORT_CLOSED", "CLIENT_CLOSED", "RPC_TIMEOUT", "CONNECTION_FAILED", "CONNECTION_REPLACED", "CANCELLED", "TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND"].includes(typeof remoteCode === "string" ? remoteCode : "") || lower.includes("cannot start after the remote client closed") || lower.includes("client closed") || lower.includes("socket hang up")) {
     return explainNotConnected(hostName, hostId);
   }
   if (remoteCode === "PERMISSION_DENIED" || lower.includes("not lent to this device")) {
