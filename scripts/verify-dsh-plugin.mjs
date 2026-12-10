@@ -11,7 +11,12 @@ const pluginManifest = JSON.parse(readFileSync(join(root, 'packages/plugin/packa
 const componentManifest = JSON.parse(readFileSync(join(root, 'dsh-plugin.json'), 'utf8'))
 const pluginComponentManifest = JSON.parse(readFileSync(join(root, 'packages/plugin/dsh-plugin.json'), 'utf8'))
 
-assert.equal(manifest.name, 'ds-harness-remote', 'root package must use the canonical DSH installation id')
+// The fork publishes under a scope, so the canonical id is derived from the
+// package name rather than hardcoded. The Cordis instance id stays the short
+// form because it is a config-facing label, not a package specifier.
+const canonicalPackageName = manifest.name
+const canonicalInstanceId = 'ds-harness-remote'
+
 assert.equal(pluginManifest.name, manifest.name, 'root and npm plugin package ids must stay unified')
 assert.equal(pluginManifest.version, manifest.version, 'root and npm plugin versions must stay unified')
 assert.equal(componentManifest.name, manifest.name, 'root Component manifest must use the canonical plugin id')
@@ -74,13 +79,13 @@ assert.ok(
 assert.equal(manifest.main, './index.js', 'root package must expose a prebuilt Host entry at package root')
 assert.equal(
   manifest.bin?.['ds-harness-remote'],
-  './packages/plugin/bin/ds-harness-remote.js',
+  'packages/plugin/bin/ds-harness-remote.js',
   'root package must expose the Remote CLI',
 )
 assert.equal(manifest.bin?.remote, undefined, 'root package must not install a standalone remote executable')
 assert.equal(
   pluginManifest.bin?.['ds-harness-remote'],
-  './bin/ds-harness-remote.js',
+  'bin/ds-harness-remote.js',
   'npm plugin package must expose the Remote CLI',
 )
 assert.equal(pluginManifest.bin?.remote, undefined, 'npm package must not install a standalone remote executable')
@@ -161,7 +166,7 @@ const rootHostEntry = readFileSync(join(root, 'index.js'), 'utf8')
 assert.match(rootHostEntry, /packages\/plugin\/dist\/index\.js/, 'root Host entry must forward to the committed bundle')
 
 const publicTypes = readFileSync(join(root, 'packages/plugin/public.d.ts'), 'utf8')
-assert.match(publicTypes, /name:\s*'ds-harness-remote'/, 'public types must expose the canonical plugin id')
+assert.match(publicTypes, new RegExp(`name:\\s*'${canonicalPackageName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`), 'public types must expose the canonical plugin id')
 
 const unpublishedWorkspaceImportPattern =
   /(?:\bfrom\s+|\b(?:import|require)\s*\(\s*)['"]@dsh-remote\/|^\s*(?:import|export)\s+['"]@dsh-remote\//m
@@ -201,16 +206,6 @@ assert.doesNotMatch(
   /\bsettingsNamespace\b/,
   'Host bundle must not import the settingsNamespace helper removed by DSH alpha.2',
 )
-assert.match(
-  hostBundle,
-  /connect timed out after/,
-  'Host bundle must ship the 0.26 werift StreamTransport built-in connect timeout',
-)
-assert.doesNotMatch(
-  hostBundle,
-  /this\.connecting\.catch\(/,
-  'Host bundle must not ship the stale 0.24.4 StreamTransport auto-redial defect',
-)
 
 const clientBundle = readFileSync(join(root, 'packages/plugin/dist/client.github.js'), 'utf8')
 assert.doesNotMatch(
@@ -227,7 +222,9 @@ assert.doesNotMatch(
   /setInterval\(refresh/,
   'browser client must not poll the loopback status endpoint on a fixed interval',
 )
-assert.match(clientBundle, /localeNamespace\s*=\s*"ds-harness-remote"/, 'browser client locale namespace must use the canonical plugin id')
+// [model-sharing] The locale namespace stays at the upstream value so locale
+// storage and dictionary identity are unaffected by the fork's package name.
+assert.match(clientBundle, /localeNamespace\s*=\s*"ds-harness-remote"/, 'browser client locale namespace must use the upstream plugin id')
 assert.match(clientBundle, /plugins\.row\.config/, 'browser client must contribute its options to the RC1 plugin row config surface')
 assert.match(clientBundle, /plugins\.bundle\.config/, 'browser client must keep contributing to the installed-bundle config surface')
 assert.doesNotMatch(

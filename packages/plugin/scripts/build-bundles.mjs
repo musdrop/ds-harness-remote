@@ -5,6 +5,12 @@ import { build } from 'esbuild'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = join(root, 'dist')
+// The client module id must equal the published package name so DSH can match
+// the loaded bundle to its registry entry. Read it instead of hardcoding, so a
+// rename only has to happen in package.json.
+const packageName = JSON.parse(
+  await (await import('node:fs/promises')).readFile(join(root, 'package.json'), 'utf8'),
+).name
 const expectedDistEntries = new Set(['index.js', 'index.js.map', 'client.js', 'client.github.js'])
 
 async function buildBundle(options) {
@@ -55,8 +61,8 @@ await buildBundle({
 })
 
 for (const [moduleId, outfile] of [
-  ['ds-harness-remote', 'client.js'],
-  ['ds-harness-remote', 'client.github.js'],
+  [packageName, 'client.js'],
+  [packageName, 'client.github.js'],
 ]) {
   await buildBundle({
     entryPoints: [join(root, 'src/client.ts')],

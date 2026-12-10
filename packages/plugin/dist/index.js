@@ -75919,7 +75919,7 @@ function parseIpv6(value) {
 }
 
 // packages/plugin/src/version.ts
-var PLUGIN_VERSION = "0.6.10";
+var PLUGIN_VERSION = "0.6.43";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -132648,7 +132648,7 @@ function compareVersions(left, right) {
 }
 
 // packages/plugin/src/plugin-self-update.ts
-var REMOTE_PLUGIN_PACKAGE = "ds-harness-remote";
+var REMOTE_PLUGIN_PACKAGE = "@musdrop/ds-harness-remote";
 var LocalPluginUpgrade = class {
   constructor(checker, manager, subscribe, requestId2 = randomUUID26) {
     this.checker = checker;
